@@ -1,0 +1,59 @@
+{
+ "version": 2,
+ "source": "checkpoint-direct",
+ "model_dir": "/models/DeepSeek-V4.1-Flash-1017",
+ "num_shards": 4,
+ "layers": {
+  "1": {
+   "dim": 256,
+   "block_size": 32,
+   "packed_fp4": false,
+   "total_rows": 384006168,
+   "source_file": "model-00047-of-00048.safetensors",
+   "source_size": 101535150936,
+   "shards": [
+    {
+     "shard_id": 0,
+     "vocab_start": 0,
+     "vocab_end": 96000564,
+     "weight_file": "/models/DeepSeek-V4.1-Flash-1017/model-00047-of-00048.safetensors",
+     "scale_file": "/models/DeepSeek-V4.1-Flash-1017/model-00047-of-00048.safetensors",
+     "weight_exact_bytes": 24576144384,
+     "scale_exact_bytes": 768004512,
+     "weight_byte_offset": 664,
+     "scale_byte_offset": 98305579672,
+     "weight_file_bytes": 24576144384,
+     "scale_file_bytes": 768004512
+    },
+    {
+     "shard_id": 1,
+     "vocab_start": 96000564,
+     "vocab_end": 192001740,
+     "weight_file": "/models/DeepSeek-V4.1-Flash-1017/model-00047-of-00048.safetensors",
+     "scale_file": "/models/DeepSeek-V4.1-Flash-1017/model-00047-of-00048.safetensors",
+     "weight_exact_bytes": 24576301056,
+     "scale_exact_bytes": 768009408,
+     "weight_byte_offset": 24576145048,
+     "scale_byte_offset": 99073584184,
+     "weight_file_bytes": 24576301056,
+     "scale_file_bytes": 768009408
+    },
+    {
+     "shard_id": 2,
+     "vocab_start": 192001740,
+     "vocab_end": 288003654,
+     "weight_file": "/models/DeepSeek-V4.1-Flash-1017/model-00047-of-00048.safetensors",
+     "scale_file": "/models/DeepSeek-V4.1-Flash-1017/model-00047-of-00048.safetensors",
+     "weight_exact_bytes": 24576489984,
+     "scale_exact_bytes": 768015312,
+     "weight_byte_offset": 49152446104,
+     "scale_byte_offset": 99841593592,
+     "weight_file_bytes": 24576489984,
+     "scale_file_bytes": 768015312
+    },
+    {
+     "shard_id": 3,
+     "vocab_start": 288003654,
+     "vocab_end": 384006168,
+     "weight_file": "/models/DeepSeek-V4.1-Flash-1017/model-00047-of-00048.safetensors",
+     "scale_fil

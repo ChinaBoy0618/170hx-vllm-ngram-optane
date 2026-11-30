@@ -1,0 +1,10 @@
+# 编译产物
+*.so
+*.o
+build/
+__pycache__/
+*.pyc
+
+# 从远端拉取的临时文件
+.fetch/
+.tmp-*

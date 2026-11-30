@@ -1,0 +1,149 @@
+--- v761/model_runner.py	2026-11-30 11:20:14.301835803 +0800
++++ v782/model_runner.py	2026-11-30 11:20:15.544841799 +0800
+@@ -28,6 +28,7 @@
+ 
+ import numpy as np
+ import torch
++from itertools import islice
+ import torch.nn as nn
+ 
+ import vllm.envs as envs
+@@ -2045,6 +2046,127 @@
+         )
+ 
+     @torch.inference_mode()
++    def _find_engram_module(self):
++        """Locate the module owning engram_batch/engram_hash (walk once)."""
++        cached = getattr(self, "_engram_module_cache", None)
++        if cached is not None:
++            return None if cached is False else cached
++        stack = [self.model]
++        seen: set[int] = set()
++        while stack:
++            obj = stack.pop()
++            if obj is None or id(obj) in seen:
++                continue
++            seen.add(id(obj))
++            if getattr(obj, "engram_hash", None) is not None:
++                self._engram_module_cache = obj
++                return obj
++            for name in ("language_model", "model"):
++                child = getattr(obj, name, None)
++                if child is not None and child is not obj:
++                    stack.append(child)
++        self._engram_module_cache = False
++        return None
++
++    def _precompute_engram(self, model_inputs, attn_metadata) -> None:
++        """v14: run Engram hash + host gather before model/cudagraph execution.
++
++        Only active with VLLM_DSV41_ENGRAM_EXTERNAL_PREPARE=1, where
++        EngramBatch.prepare_embeddings() is a no-op. Keeps the CPU page-cache
++        gather outside stream capture so FULL decode graphs stay usable.
++        """
++        lm = self._find_engram_module()
++        if lm is None:
++            logger.warning_once("[v14dbg] precompute: engram module not found")
++            return
++        engram_batch = getattr(lm, "engram_batch", None)
++        engram_hash = getattr(lm, "engram_hash", None)
++        if engram_hash is None:
++            logger.warning_once("[v14dbg] precompute: engram_hash missing")
++            return
++        owner = engram_batch
++        if owner is None:
++            # TP-sharded tables have no EngramBatch; each layer owns an Engram.
++            for layer in islice(lm.layers, lm.start_layer, lm.end_layer):
++                owner = getattr(layer, "engram", None)
++                if owner is not None:
++                    break
++        if owner is None or not getattr(owner, "external_prepare", False):
++            logger.warning_once(
++                "[v14dbg] precompute: external_prepare=False owner=%s",
++                type(owner).__name__ if owner is not None else "None",
++            )
++            return
++        if not isinstance(attn_metadata, dict) or not engram_hash.ensure_cache():
++            logger.warning_once(
++                "[v14dbg] precompute: attn_type=%s ensure_cache=%s",
++                type(attn_metadata).__name__,
++                engram_hash.ensure_cache(),
++            )
++            return
++        input_ids = model_inputs.get("input_ids")
++        positions = model_inputs.get("positions")
++        lookback = model_inputs.get("lookback_token_ids")
++        if input_ids is None or positions is None or lookback is None:
++            logger.warning_once(
++                "[v14dbg] precompute: missing inputs ids=%s pos=%s lb=%s",
++                input_ids is not None,
++                positions is not None,
++                lookback is not None,
++            )
++            return
++        swa = attn_metadata.get(lm.engram_swa_prefix)
++        if swa is None:
++            logger.warning_once(
++                "[v14dbg] precompute: no swa key=%s keys=%s",
++                lm.engram_swa_prefix,
++                list(attn_metadata)[:6],
++            )
++            return
++        from vllm.models.deepseek_v41.common.mm_preprocess import image_sentinel_mask
++
++        engram_hashes = engram_hash(
++            input_ids,
++            positions,
++            swa.query_start_loc,
++            image_sentinel_mask(input_ids),
++            lookback,
++            image_sentinel_mask(lookback),
++        )
++        logger.warning_once(
++            "[v14dbg] precompute OK shape=%s batch=%s",
++            tuple(engram_hashes.shape),
++            engram_batch is not None,
++        )
++        compute_stream = torch.cuda.current_stream()
++        if engram_batch is not None:
++            event = engram_batch.precompute_embeddings(engram_hashes)
++            if event is not None:
++                compute_stream.wait_event(event)
++        else:
++            from vllm.models.deepseek_v41.common.engram import gather_engram_hashes
++
++            gathered = gather_engram_hashes(
++                engram_hashes, dp_shared_memory=lm.engram_dp_shared_memory
++            )
++            for layer in islice(lm.layers, lm.start_layer, lm.end_layer):
++                engram = getattr(layer, "engram", None)
++                if engram is not None:
++                    event = engram.precompute_embeddings(
++                        gathered[:, engram.layer_hash_index]
++                    )
++                    # GPU-side wait only: the host keeps preparing the next step.
++                    if event is not None:
++                        compute_stream.wait_event(event)
++                    if not getattr(self, "_engram_check_done", False):
++                        self._engram_check_done = True
++                        torch.cuda.synchronize()
++                        logger.warning(
++                            "[v17dbg] staged_rows[0] abs sum=%.6f shape=%s",
++                            float(engram.staged_rows[0].float().abs().sum()),
++                            tuple(engram.staged_rows.shape),
++                        )
++
+     def execute_model(
+         self,
+         scheduler_output: SchedulerOutput,
+@@ -2352,6 +2474,10 @@
+         self.step_timing.forward_start()
+ 
+         # Run model.
++        # v14: with VLLM_DSV41_ENGRAM_EXTERNAL_PREPARE=1 the Engram host gather
++        # runs here (outside any stream capture) and fills the static staging
++        # buffer the model/cudagraph reads.
++        self._precompute_engram(model_inputs, attn_metadata)
+         if batch_desc.cg_mode == CUDAGraphMode.FULL:
+             # Use explicit cudagraph replay for FULL mode.
+             # NOTE(woosuk): Here, we don't need to pass the input tensors,

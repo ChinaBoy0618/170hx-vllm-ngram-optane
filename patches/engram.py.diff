@@ -1,0 +1,137 @@
+--- v761/engram.py	2026-11-30 11:20:13.866833705 +0800
++++ v782/engram.py	2026-11-30 11:20:15.155839923 +0800
+@@ -1607,6 +1607,9 @@
+     def load_weight(
+         self, param: torch.nn.Parameter, loaded_weight: torch.Tensor
+     ) -> None:
++        if getattr(self, "_ssd", None) is not None:
++            # Rows are read directly from the checkpoint files.
++            return
+         if self.group.rank_in_group == 0:
+             _engram_head_shard_weight_loader(param, loaded_weight)
+         # Read order may differ across ranks. Equal load counts ensure all shared
+@@ -1767,6 +1770,8 @@
+             raise RuntimeError("Engram CPU offload requires UVA support")
+         self._views: tuple[torch.Tensor, torch.Tensor] | None = None
+         self._view_src: tuple[int, int] | None = None
++        # v19: direct-I/O table (VLLM_DSV41_ENGRAM_STORAGE=ssd).
++        self._ssd = None
+         self.num_embeddings = num_embeddings
+         self.dim = dim
+         self.block_size = block_size
+@@ -2016,6 +2021,35 @@
+         TP2 Prefill) map ``PROT_READ`` without CUDA registration and read via
+         C++ ``engram_cpu_gather_*_multi`` -> pinned staging -> async H2D DMA.
+         """
++        if os.environ.get("VLLM_DSV41_ENGRAM_STORAGE", "") == "ssd":
++            from .engram_ssd import EngramSSD
++
++            max_tokens = (
++                get_current_vllm_config().scheduler_config.max_num_batched_tokens
++            )
++            self._ssd = EngramSSD(
++                manifest_path=str(Path(shm_dir) / "manifest.json"),
++                layer_id=int(self.layer_id),
++                vocab_start=self.vocab_start_idx,
++                vocab_end=self.vocab_end_idx,
++                dim=self.dim,
++                block_size=self.block_size,
++                max_rows=max_tokens * self.part_n_hash_cols * self.dp_size,
++                cache_gib=float(
++                    os.environ.get("VLLM_DSV41_ENGRAM_SSD_CACHE_GIB", "8")
++                ),
++            )
++            logger.info(
++                "Engram SSD enabled for layer %s (vocab %d..%d, cache %.1f GiB)",
++                self.layer_id,
++                self.vocab_start_idx,
++                self.vocab_end_idx,
++                float(os.environ.get("VLLM_DSV41_ENGRAM_SSD_CACHE_GIB", "8")),
++            )
++            return (
++                torch.empty(0, self.row_bytes, dtype=weight_dtype),
++                torch.empty(0, scale_dim, dtype=torch.uint8),
++            )
+         root = Path(shm_dir)
+         manifest_path = root / "manifest.json"
+         if not manifest_path.is_file():
+@@ -2293,6 +2327,8 @@
+         return self.cpu_offload and self._packed is None
+ 
+     def _storage(self) -> tuple[torch.Tensor, torch.Tensor]:
++        if self._ssd is not None:
++            raise RuntimeError("Engram SSD tables have no host storage")
+         if self._shared_memory is not None:
+             return self._shared_memory.get_views(self.weight, self.weight_scale_inv)
+         if not self.cpu_offload:
+@@ -2645,6 +2681,15 @@
+ 
+         `background` limits the grid to leave SMs for concurrent work.
+         """
++        if self._ssd is not None:
++            # Direct O_DIRECT + AIO gather; host only enqueues, GPU waits on an
++            # event, so this is safe to call right before a FULL graph replay.
++            # `indices` carries all TP heads; keep only this rank's columns.
++            cols = indices[
++                :, self.head_start : self.head_start + self.local_valid_heads
++            ]
++            self._ssd.lookup(cols, out.flatten(0, 1))
++            return
+         if self.packed_fp4 and out.dtype == torch.uint8:
+             raise ValueError("MXFP4 Engram tables do not support packed FP8 output")
+         rows = indices.shape[0] * self.part_n_hash_cols
+@@ -3337,10 +3382,42 @@
+         self._prefetch_start = torch.cuda.Event()
+         self._prefetch_done = torch.cuda.Event()
+         self._pending_cpu_task: _AsyncPrefetchTask | None = None
++        # v14: the runner precomputes rows outside the CUDA graph when enabled.
++        self._external_prepare = (
++            os.environ.get("VLLM_DSV41_ENGRAM_EXTERNAL_PREPARE", "0") == "1"
++        )
++
++    @property
++    def external_prepare(self) -> bool:
++        return getattr(self, "_external_prepare", False)
++
++    def precompute_embeddings(self, hash_ids: torch.Tensor):
++        """Host gather for the external-precompute path, off the critical path.
++
++        Returns a CUDA event recorded after the H2D completes (or None when the
++        lookup ran inline). The caller must make the compute stream wait on it
++        before the graph reads `staged_rows` -- no host-side synchronise.
++        """
++        rows = self.staged_rows[: hash_ids.shape[0]]
++        assert rows.shape[0] == hash_ids.shape[0], "engram staging buffer too small"
++        if self._prefetch_stream is None:
++            self.embed_tokens.lookup(hash_ids, rows)
++            return None
++        self._start_prefetch(hash_ids, rows)
++        task = self._pending_cpu_task
++        self._pending_cpu_task = None
++        if task is not None:
++            # Wait only for the worker (its own stream), not the main stream.
++            task.wait()
++        return None
+ 
+     def prepare_embeddings(self, hash_ids: torch.Tensor) -> None:
+         """Look up, or prefetch from host memory, rows before the decoder layers
+         consume them; DP-sharded tables take the group's gathered hash IDs."""
++        if self.external_prepare:
++            # v14: the runner already ran precompute_embeddings() outside the
++            # graph. During capture this must stay a pure no-op (no host CUDA).
++            return
+         rows = self.staged_rows[: hash_ids.shape[0]]
+         assert rows.shape[0] == hash_ids.shape[0], "engram staging buffer too small"
+         if self._prefetch_stream is None:
+@@ -3398,7 +3475,10 @@
+         torch.cuda.current_stream().wait_event(event)
+ 
+     def _ready_rows(self, num_tokens: int) -> torch.Tensor:
+-        if self._prefetch_done is not None:
++        # v17: inside a stream capture the prefetch event lives on the worker's
++        # (uncaptured) stream; waiting on it there is illegal. The external
++        # precompute already ordered the gather before the graph replays.
++        if self._prefetch_done is not None and not _is_graph_capture_active():
+             self._finish_prefetch(self._prefetch_done)
+         if self.embed_tokens.dp_size > 1:
+             slot = engram_gathered_num_tokens()
